@@ -28,11 +28,13 @@ import os
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # -I 隔离模式隐含 -P，不自动把脚本目录加入 sys.path，这里显式补上
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import planner  # noqa: E402
+import trace as tracemod  # noqa: E402  可追溯展品交付（使用期/接触/通知/复检/交付）
 
 
 # ---------------------------------------------------------------- 台账状态
@@ -44,16 +46,28 @@ class Backend:
         self.path = os.path.join(data_dir, "backend.json")
         self.lock = threading.RLock()
         self.state = self._blank()
+        migrated = False
         if os.path.exists(self.path):
             with open(self.path, "r", encoding="utf-8") as f:
                 self.state = json.load(f)
+            # 升级前旧台账：补追溯结构，旧组标记不在追溯范围（不补造接触）
+            migrated = tracemod.migrate_if_needed(self.state)
+        if migrated:
+            self.save()
 
     @staticmethod
     def _blank():
         return {"initialized": False, "fixtures": {}, "stations": {},
                 "groups": {}, "location": {}, "release": {}, "tickets": {},
                 "faults": {}, "repairs": {}, "isolation": {},
-                "idempotency": {}, "seq": 0}
+                "idempotency": {}, "seq": 0,
+                # 可追溯展品交付：使用期 / 展品档案 / 接触 / 工序记录 /
+                # 追溯通知 / 复检 / 实际交付
+                "trace_schema": tracemod.TRACE_SCHEMA,
+                "trace_seq": 0,
+                "tenures": {}, "tenure_current": {}, "exhibits": {},
+                "contacts": {}, "confirms": {}, "notices": {},
+                "reinspections": {}, "deliveries": {}}
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -239,6 +253,8 @@ def apply_ticket_success(st, t: dict):
         st["isolation"][old] = {"station": sid, "state": "isolated",
                                 "via": "swap", "ticket": t["id"]}
         _clear_deferred_fault_iso(st, old, sid)
+        # 换夹成功：给新装上展品的替换件登记一次接触（旧件历史接触保留）
+        tracemod.record_ticket_contacts(st, t)
         return
     for fid in t["return_ids"]:
         st["location"][fid] = ["station", sid]
@@ -250,6 +266,8 @@ def apply_ticket_success(st, t: dict):
     for fid in t["take_ids"]:
         st["location"][fid] = ["group", t["group"]]
         st["release"][fid] = t["take_release"][fid]
+    # 取用成功：给每只新装到展品上的夹具登记一次接触（与结清同一变更生效）
+    tracemod.record_ticket_contacts(st, t)
 
 
 def _clear_deferred_fault_iso(st, fid: str, sid: str):
@@ -333,6 +351,9 @@ def settle_repair(st, o: dict, receipt: dict):
         if iso is not None and iso.get("state") == "isolated":
             iso["state"] = "cleared"
             iso["repair"] = o["id"]
+        # 后台核实检修合格与使用期更替在同一变更内一致完成：旧期封口、
+        # 新期开启；重复回执在上方 status 守卫处即返回，不会再次更替。
+        tracemod.rollover_tenure(st, o)
 
 
 def _pending_repairs(st):
@@ -497,6 +518,8 @@ def cmd_setup(be: Backend, body: dict) -> dict:
         st["fixtures"][fid] = {"category": cat, "home": home}
         st["location"][fid] = ["station", home]
     st["initialized"] = True
+    # 每只夹具自登记起拥有第 1 个使用期（旧期保留、检修核实后更替）
+    tracemod.init_registration_tenures(st)
     be.state = st
     be.save()
     # 把各台初始柜存推送到模拟台端（仅初始化时）
@@ -535,10 +558,31 @@ def cmd_add_group(be: Backend, body: dict) -> dict:
         if not isinstance(methods, list) or not methods:
             raise HttpError(400, "need_methods", step=i + 1)
         steps.append([validate_method(m, len(steps_in), i + 1) for m in methods])
-    st["groups"][gid] = {"steps": steps, "progress": 0, "status": "active"}
+    # 新受理的每组对应一件展品：展品号缺省沿用组号，保证旧调用方式仍可用。
+    # 升级前已落盘的旧组在迁移时标记 traceable=False，不会走到这里。
+    ex_in = body.get("exhibit")
+    ex_in = ex_in if isinstance(ex_in, dict) else {}
+    exhibit_id = body.get("exhibit_id") or ex_in.get("id") or gid
+    exhibit_name = body.get("exhibit_name") or ex_in.get("name") or exhibit_id
+    if not isinstance(exhibit_id, str) or not exhibit_id.strip():
+        raise HttpError(400, "bad_exhibit_id")
+    exhibit_id = exhibit_id.strip()
+    if not isinstance(exhibit_name, str):
+        exhibit_name = str(exhibit_name)
+    for other_gid, ex in st.get("exhibits", {}).items():
+        if ex.get("exhibit_id") == exhibit_id and other_gid != gid:
+            raise HttpError(409, "exhibit_exists", exhibit_id=exhibit_id,
+                            gid=other_gid)
+    st["groups"][gid] = {"steps": steps, "progress": 0, "status": "active",
+                         "traceable": True, "exhibit_id": exhibit_id}
+    st["exhibits"][gid] = {"gid": gid, "exhibit_id": exhibit_id,
+                           "name": exhibit_name.strip() or exhibit_id,
+                           "traceable": True, "legacy": False,
+                           "created_at": time.time()}
     require_combo_ok(st)  # 受理后所有已受理组仍须能全部做完并退齐；拒绝由 HTTP 层回滚
     be.save()
-    return {"ok": True, "gid": gid, "steps": len(steps)}
+    return {"ok": True, "gid": gid, "exhibit_id": exhibit_id,
+            "exhibit_name": st["exhibits"][gid]["name"], "steps": len(steps)}
 
 
 def _refresh_group_status(st, gid):
@@ -616,10 +660,14 @@ def cmd_confirm(be: Backend, body: dict) -> dict:
         st["release"][fid] = max(st["release"].get(fid, 0), until)
     g["progress"] = p + 1
     require_combo_ok(st)
+    # 工序确认生效：落工序记录，并按实际使用编号各登记一次接触（同一变更）
+    op = tracemod.record_confirm(st, gid, mi, use_fids, p + 1)
     _refresh_group_status(st, gid)
     be.save()
     return {"ok": True, "gid": gid, "progress": g["progress"],
-            "status": g["status"]}
+            "status": g["status"],
+            "confirm_id": op["id"] if op else None,
+            "contact_ids": op["contact_ids"] if op else []}
 
 
 def cmd_issue_ticket(be: Backend, body: dict) -> dict:
@@ -1083,15 +1131,23 @@ def cmd_state(be: Backend) -> dict:
     groups_view = {}
     for gid, g in sorted(st["groups"].items()):
         _refresh_group_status(st, gid)
+        ex = st.get("exhibits", {}).get(gid, {})
         groups_view[gid] = {
             "progress": g["progress"], "total_steps": len(g["steps"]),
             "status": g["status"],
             "holds": sorted(fid for fid, w in st["location"].items()
                             if w == ["group", gid]),
             "pending_ticket": _group_pending(st, gid),
+            "traceable": g.get("traceable", True),
+            "exhibit_id": g.get("exhibit_id", ex.get("exhibit_id", gid)),
+            "exhibit_name": ex.get("name"),
+            "delivery_id": tracemod.delivery_for_gid(st, gid)["id"]
+                           if tracemod.delivery_for_gid(st, gid) else None,
         }
     return {
         "initialized": st["initialized"],
+        "trace_schema": st.get("trace_schema"),
+        "trace_seq": st.get("trace_seq", 0),
         "stations": {sid: {"port": cfg["port"]}
                      for sid, cfg in st["stations"].items()},
         "fixtures": fixtures_view,
@@ -1108,7 +1164,332 @@ def cmd_state(be: Backend) -> dict:
                             if st["repairs"][oid]["status"] == "pending"],
         "tickets": {tid: _public_ticket(st, tid)
                     for tid in sorted(st["tickets"])},
+        # ---- 可追溯展品交付台账 ----
+        "tenures": {tid: tracemod.tenure_view(st, t)
+                    for tid, t in sorted(st.get("tenures", {}).items(),
+                                         key=lambda kv: tracemod.id_num(kv[0]))},
+        "contacts": {cid: tracemod.contact_view(c)
+                     for cid, c in sorted(st.get("contacts", {}).items(),
+                                          key=lambda kv: tracemod.id_num(kv[0]))},
+        "confirms": {oid: op for oid, op in sorted(
+            st.get("confirms", {}).items(),
+            key=lambda kv: tracemod.id_num(kv[0]))},
+        "notices": {nid: tracemod.notice_public(n)
+                    for nid, n in sorted(st.get("notices", {}).items(),
+                                         key=lambda kv: tracemod.id_num(kv[0]))},
+        "reinspections": {rid: ri for rid, ri in sorted(
+            st.get("reinspections", {}).items(),
+            key=lambda kv: tracemod.id_num(kv[0]))},
+        "deliveries": {did: tracemod.delivery_view(d)
+                       for did, d in sorted(st.get("deliveries", {}).items(),
+                                            key=lambda kv: tracemod.id_num(kv[0]))},
+        "exhibits": {gid: tracemod.exhibit_record_view(st, gid)
+                     for gid in sorted(st.get("exhibits", {}))},
     }
+
+
+# ---------------------------------------------------------------- 追溯交付
+
+def _require_traceable_group(st: dict, gid: str) -> dict:
+    if gid not in st.get("groups", {}):
+        raise HttpError(404, "unknown_group", gid=gid)
+    g = st["groups"][gid]
+    if g.get("traceable", True) is False:
+        raise HttpError(409, "legacy_group_out_of_trace_scope", gid=gid,
+                        detail="升级前已受理的组沿用原办理方式，不在追溯范围，"
+                               "不补造接触记录")
+    return g
+
+
+def cmd_publish_notice(be: Backend, body: dict) -> dict:
+    """质检员针对指定夹具使用期发布追溯通知（只写通知，不动任何业务状态）。"""
+    st = be.state
+    tid = (body.get("tenure_id") or body.get("tenure")
+           or body.get("period_id") or body.get("period"))
+    if not tid or tid not in st.get("tenures", {}):
+        raise HttpError(404, "unknown_tenure", tenure_id=tid)
+    tenure = st["tenures"][tid]
+    title = body.get("title")
+    inspector = body.get("inspector")
+    note = body.get("note")
+    if title is not None and not isinstance(title, str):
+        raise HttpError(400, "bad_notice_title")
+    if inspector is not None and not isinstance(inspector, str):
+        raise HttpError(400, "bad_inspector")
+    nid = tracemod.alloc(st, "NT")
+    notice = {
+        "id": nid, "tenure_id": tid, "fixture": tenure["fixture"],
+        "title": (title or ("追溯通知 %s（夹具 %s 第 %d 使用期）"
+                            % (nid, tenure["fixture"], tenure["ordinal"]))),
+        "inspector": inspector or "质检员",
+        "note": note if isinstance(note, str) else None,
+        "created_at": time.time(),
+    }
+    st["notices"][nid] = notice
+    be.save()
+    return {"ok": True, "notice": tracemod.notice_public(notice),
+            "detail": tracemod.build_notice_view(st, nid)}
+
+
+def cmd_register_reinspection(be: Backend, body: dict) -> dict:
+    """质检员登记复检合格，注明通知/展品/本次覆盖的已证实接触。
+
+    复检只解除所列接触在该通知下的原因；该展品在本通知下若还有未决票
+    待核实原因，必须先结清（成功补实或整笔撤销）。
+    """
+    st = be.state
+    nid = body.get("notice_id") or body.get("notice")
+    if not nid or nid not in st.get("notices", {}):
+        raise HttpError(404, "unknown_notice", notice_id=nid)
+    notice = st["notices"][nid]
+    gid = _resolve_gid(st, body)
+    if not gid:
+        raise HttpError(400, "need_gid_or_exhibit_id")
+    _require_traceable_group(st, gid)
+    contact_ids = body.get("contact_ids")
+    if contact_ids is None:
+        contact_ids = body.get("contacts")
+    if isinstance(contact_ids, list):
+        norm = []
+        for item in contact_ids:
+            if isinstance(item, str):
+                norm.append(item)
+            elif isinstance(item, dict) and item.get("id"):
+                norm.append(item["id"])
+        contact_ids = norm
+    if not isinstance(contact_ids, list) or not contact_ids:
+        raise HttpError(400, "need_contact_ids")
+    if len(set(contact_ids)) != len(contact_ids):
+        raise HttpError(400, "dup_contact_ids")
+    tenure_id = notice["tenure_id"]
+    for cid in contact_ids:
+        c = st.get("contacts", {}).get(cid)
+        if c is None:
+            raise HttpError(404, "unknown_contact", contact_id=cid)
+        if c["tenure_id"] != tenure_id:
+            raise HttpError(409, "contact_tenure_mismatch", contact_id=cid,
+                            contact_tenure=c["tenure_id"],
+                            notice_tenure=tenure_id)
+        if c["gid"] != gid:
+            raise HttpError(409, "contact_not_for_exhibit", contact_id=cid,
+                            contact_group=c["gid"], gid=gid)
+    pending = tracemod.pending_install_tickets(st, notice["fixture"], gid)
+    if pending:
+        raise HttpError(409, "pending_reasons_must_settle_first", gid=gid,
+                        pending_ticket_ids=[t["id"] for t in pending],
+                        pending_reasons=[tracemod._ticket_reason_view(t)
+                                         for t in pending])
+    rid = tracemod.alloc(st, "RI")
+    ri = {
+        "id": rid, "notice_id": nid, "gid": gid,
+        "exhibit_id": st["exhibits"][gid]["exhibit_id"],
+        "contact_ids": list(contact_ids),
+        "inspector": body.get("inspector") or "质检员",
+        "note": body.get("note") if isinstance(body.get("note"), str) else None,
+        "created_at": time.time(),
+    }
+    st["reinspections"][rid] = ri
+    be.save()
+    view = tracemod.build_notice_view(st, nid)
+    row = next(r for r in view["exhibits"] if r["gid"] == gid)
+    return {"ok": True, "reinspection": ri,
+            "notice_id": nid, "gid": gid,
+            "remaining_open_contact_ids": row["open_contact_ids"],
+            "classification": row["classification"],
+            "classification_label": row["classification_label"],
+            "notice_detail": view}
+
+
+def _resolve_gid(st: dict, body: dict) -> str | None:
+    gid = body.get("gid")
+    if gid:
+        return gid
+    ex_id = body.get("exhibit_id") or body.get("artifact_id")
+    if ex_id:
+        for g, ex in st.get("exhibits", {}).items():
+            if ex.get("exhibit_id") == ex_id:
+                return g
+    return None
+
+
+def cmd_register_delivery(be: Backend, body: dict) -> dict:
+    """库管登记一件展品的一次实际交付，记录接收方。
+
+    前提：工序全部完成、夹具实际退齐、该组没有未决票，且跨所有通知没有
+    待核实 / 待复检的开放原因。每件（每组）只能登记一次交付。
+    可用 ``gid`` 或 ``exhibit_id`` 定位展品。
+    """
+    st = be.state
+    gid = _resolve_gid(st, body)
+    if not gid:
+        raise HttpError(400, "need_gid_or_exhibit_id")
+    g = _require_traceable_group(st, gid)
+    existing = tracemod.delivery_for_gid(st, gid)
+    if existing is not None:
+        raise HttpError(409, "already_delivered", gid=gid,
+                        delivery=tracemod.delivery_view(existing))
+    receiver = body.get("receiver") or body.get("receiver_name") \
+        or body.get("recipient")
+    if not isinstance(receiver, str) or not receiver.strip():
+        raise HttpError(400, "need_receiver")
+    receiver = receiver.strip()
+    if len(receiver) > 200:
+        raise HttpError(400, "receiver_too_long")
+    receiver_org = body.get("receiver_org")
+    if receiver_org is not None and not isinstance(receiver_org, str):
+        raise HttpError(400, "bad_receiver_org")
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        raise HttpError(400, "bad_delivery_note")
+    # 1) 工序全部完成
+    p = g["progress"]
+    nsteps = len(g["steps"])
+    if p < nsteps:
+        raise HttpError(409, "group_steps_incomplete", gid=gid,
+                        progress=p, total_steps=nsteps)
+    # 2) 夹具实际退齐（台账去向里不再有该组持有）
+    holds = sorted(fid for fid, where in st["location"].items()
+                   if where == ["group", gid])
+    if holds:
+        raise HttpError(409, "fixtures_not_returned", gid=gid, holds=holds)
+    # 3) 该组没有未决票
+    block = _group_pending(st, gid)
+    if block:
+        raise HttpError(409, "group_has_pending_ticket", gid=gid,
+                        ticket_id=block)
+    # 4) 跨所有追溯通知没有待核实 / 待复检的开放原因
+    reasons = tracemod.open_trace_reasons(st, gid)
+    if reasons:
+        raise HttpError(409, "trace_reasons_open", gid=gid, reasons=reasons)
+    did = tracemod.alloc(st, "DL")
+    ex = st["exhibits"][gid]
+    d = {
+        "id": did, "gid": gid, "exhibit_id": ex["exhibit_id"],
+        "exhibit_name": ex.get("name"),
+        "receiver": receiver,
+        "receiver_org": (receiver_org.strip() if isinstance(receiver_org, str)
+                         and receiver_org.strip() else None),
+        "note": note if isinstance(note, str) and note.strip() else None,
+        "delivered_at": time.time(),
+    }
+    st["deliveries"][did] = d
+    g["delivery_id"] = did
+    _refresh_group_status(st, gid)
+    be.save()
+    return {"ok": True, "delivery": tracemod.delivery_view(d),
+            "exhibit": tracemod.exhibit_record_view(st, gid)}
+
+
+# ---------------------------------------------------------------- 追溯查询
+
+def cmd_list_tenures(be: Backend, q: dict) -> dict:
+    st = be.state
+    fids = q.get("fixture") or []
+    only_current = q.get("current", [None])[0] in ("1", "true", "True")
+    out = []
+    for t in sorted(st.get("tenures", {}).values(),
+                    key=lambda t: tracemod.id_num(t["id"])):
+        if fids and t["fixture"] not in fids:
+            continue
+        if only_current and not t.get("current"):
+            continue
+        out.append(tracemod.tenure_view(st, t))
+    return {"tenures": out}
+
+
+def cmd_get_tenure(be: Backend, tid: str) -> dict:
+    st = be.state
+    t = st.get("tenures", {}).get(tid)
+    if t is None:
+        raise HttpError(404, "unknown_tenure", tenure_id=tid)
+    return {"tenure": tracemod.tenure_view(st, t, with_contacts=True)}
+
+
+def cmd_list_contacts(be: Backend, q: dict) -> dict:
+    st = be.state
+    tenure_id = (q.get("tenure_id") or [None])[0]
+    fid = (q.get("fixture") or [None])[0]
+    gid = (q.get("gid") or [None])[0]
+    notice_id = (q.get("notice_id") or [None])[0]
+    notice_tenure = None
+    covered: set[str] = set()
+    if notice_id:
+        n = st.get("notices", {}).get(notice_id)
+        if n is None:
+            raise HttpError(404, "unknown_notice", notice_id=notice_id)
+        notice_tenure = n["tenure_id"]
+        covered = tracemod.covered_contact_ids(st, notice_id)
+    out = []
+    for c in sorted(st.get("contacts", {}).values(),
+                    key=lambda c: (c.get("at", 0), c["id"])):
+        if tenure_id and c["tenure_id"] != tenure_id:
+            continue
+        if notice_tenure and c["tenure_id"] != notice_tenure:
+            continue
+        if fid and c["fixture"] != fid:
+            continue
+        if gid and c["gid"] != gid:
+            continue
+        out.append(tracemod.contact_view(
+            c, covered=c["id"] in covered))
+    return {"contacts": out, "count": len(out)}
+
+
+def cmd_list_notices(be: Backend) -> dict:
+    st = be.state
+    out = []
+    for nid in sorted(st.get("notices", {}), key=tracemod.id_num):
+        view = tracemod.build_notice_view(st, nid)
+        out.append({"notice": view["notice"], "counts": view["counts"]})
+    return {"notices": out}
+
+
+def cmd_get_notice(be: Backend, nid: str) -> dict:
+    st = be.state
+    if nid not in st.get("notices", {}):
+        raise HttpError(404, "unknown_notice", notice_id=nid)
+    return tracemod.build_notice_view(st, nid)
+
+
+def cmd_list_reinspections(be: Backend, q: dict) -> dict:
+    st = be.state
+    notice_id = (q.get("notice_id") or [None])[0]
+    gid = (q.get("gid") or [None])[0]
+    out = []
+    for ri in sorted(st.get("reinspections", {}).values(),
+                     key=lambda r: tracemod.id_num(r["id"])):
+        if notice_id and ri["notice_id"] != notice_id:
+            continue
+        if gid and ri["gid"] != gid:
+            continue
+        out.append(dict(ri))
+    return {"reinspections": out}
+
+
+def cmd_list_deliveries(be: Backend) -> dict:
+    st = be.state
+    return {"deliveries": [tracemod.delivery_view(d)
+                           for d in sorted(st.get("deliveries", {}).values(),
+                                           key=lambda d: tracemod.id_num(d["id"]))]}
+
+
+def cmd_get_delivery(be: Backend, did: str) -> dict:
+    st = be.state
+    d = st.get("deliveries", {}).get(did)
+    if d is None:
+        raise HttpError(404, "unknown_delivery", delivery_id=did)
+    return {"delivery": tracemod.delivery_view(d)}
+
+
+def cmd_list_exhibits(be: Backend) -> dict:
+    return {"exhibits": tracemod.list_exhibits(be.state)}
+
+
+def cmd_get_exhibit(be: Backend, gid: str) -> dict:
+    st = be.state
+    if gid not in st.get("groups", {}):
+        raise HttpError(404, "unknown_group", gid=gid)
+    return tracemod.build_exhibit_view(st, gid)
 
 
 # ---------------------------------------------------------------- HTTP 层
@@ -1125,6 +1506,14 @@ ROUTES = {
     ("POST", "/receipt"): lambda be, b: cmd_receipt(be, b),
     ("POST", "/reconcile"): lambda be, b: (reconcile(be), {"ok": True})[1],
     ("POST", "/plan"): lambda be, b: cmd_plan(be, b),
+    ("POST", "/notices"): lambda be, b: cmd_publish_notice(be, b),
+    ("POST", "/trace/notices"): lambda be, b: cmd_publish_notice(be, b),
+    ("POST", "/reinspections"): lambda be, b: cmd_register_reinspection(be, b),
+    ("POST", "/trace/reinspections"): lambda be, b: cmd_register_reinspection(be, b),
+    ("POST", "/rechecks"): lambda be, b: cmd_register_reinspection(be, b),
+    ("POST", "/deliveries"): lambda be, b: cmd_register_delivery(be, b),
+    ("POST", "/deliver"): lambda be, b: cmd_register_delivery(be, b),
+    ("POST", "/delivery"): lambda be, b: cmd_register_delivery(be, b),
 }
 
 
@@ -1144,12 +1533,55 @@ def make_handler(be: Backend):
         def do_GET(self):
             with be.lock:
                 try:
-                    if self.path == "/health":
+                    parsed = urllib.parse.urlsplit(self.path)
+                    path = parsed.path
+                    query = urllib.parse.parse_qs(parsed.query)
+                    if path == "/health":
                         self._send(200, {"ok": True})
-                    elif self.path == "/state":
+                    elif path == "/state":
                         self._send(200, cmd_state(be))
-                    elif self.path.startswith("/idempotency/"):
-                        rid = self.path[len("/idempotency/"):]
+                    elif path == "/tenures":
+                        self._send(200, cmd_list_tenures(be, query))
+                    elif path.startswith("/tenures/"):
+                        self._send(200, cmd_get_tenure(
+                            be, urllib.parse.unquote(path[len("/tenures/"):])))
+                    elif path.startswith("/fixtures/") and path.endswith("/tenures"):
+                        fid = urllib.parse.unquote(
+                            path[len("/fixtures/"):-len("/tenures")])
+                        q2 = dict(query)
+                        q2["fixture"] = [fid]
+                        self._send(200, cmd_list_tenures(be, q2))
+                    elif path.startswith("/fixtures/") and path.endswith("/contacts"):
+                        fid = urllib.parse.unquote(
+                            path[len("/fixtures/"):-len("/contacts")])
+                        q2 = dict(query)
+                        q2["fixture"] = [fid]
+                        self._send(200, cmd_list_contacts(be, q2))
+                    elif path in ("/trace/contacts", "/contacts"):
+                        self._send(200, cmd_list_contacts(be, query))
+                    elif path in ("/notices", "/trace/notices"):
+                        self._send(200, cmd_list_notices(be))
+                    elif path.startswith("/notices/") or path.startswith("/trace/notices/"):
+                        prefix = "/trace/notices/" if path.startswith("/trace/notices/") else "/notices/"
+                        self._send(200, cmd_get_notice(
+                            be, urllib.parse.unquote(path[len(prefix):])))
+                    elif path in ("/reinspections", "/rechecks",
+                                  "/trace/reinspections"):
+                        self._send(200, cmd_list_reinspections(be, query))
+                    elif path == "/deliveries":
+                        self._send(200, cmd_list_deliveries(be))
+                    elif path.startswith("/deliveries/"):
+                        self._send(200, cmd_get_delivery(
+                            be, urllib.parse.unquote(path[len("/deliveries/"):])))
+                    elif path == "/trace/exhibits":
+                        self._send(200, cmd_list_exhibits(be))
+                    elif path.startswith("/trace/exhibits/"):
+                        self._send(200, cmd_get_exhibit(
+                            be, urllib.parse.unquote(
+                                path[len("/trace/exhibits/"):])))
+                    elif path.startswith("/idempotency/"):
+                        rid = urllib.parse.unquote(
+                            path[len("/idempotency/"):])
                         rec = be.state["idempotency"].get(rid)
                         if not rec:
                             self._send(404, {"error": "unknown_request_id"})
@@ -1167,14 +1599,32 @@ def make_handler(be: Backend):
             except Exception as e:
                 self._send(400, {"error": "bad_json", "detail": str(e)})
                 return
-            route = ROUTES.get((self.command, self.path))
+            if not isinstance(body, dict):
+                body = {}
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            # RESTful 交付别名：/groups/<gid>/deliver( y)、
+            # /exhibits/<exhibit_id>/deliver(y)（路径参数并入请求体）
+            for prefix, field in (("/groups/", "gid"),
+                                  ("/exhibits/", "exhibit_id")):
+                for suffix in ("/deliveries", "/delivery", "/deliver"):
+                    if path.startswith(prefix) and path.endswith(suffix) \
+                            and len(path) > len(prefix) + len(suffix):
+                        ident = urllib.parse.unquote(
+                            path[len(prefix):len(path) - len(suffix)])
+                        body.setdefault(field, ident)
+                        path = "/deliveries"
+                        break
+                if path == "/deliveries":
+                    break
+            route = ROUTES.get((self.command, path))
             if route is None:
                 self._send(404, {"error": "not_found"})
                 return
             rid = body.get("request_id") if isinstance(body, dict) else None
             with be.lock:
                 if rid:
-                    key = "%s|%s" % (self.path, rid)
+                    key = "%s|%s" % (path, rid)
                     digest = hashlib.sha256(
                         json.dumps(body, sort_keys=True, ensure_ascii=False)
                         .encode("utf-8")).hexdigest()
