@@ -19,6 +19,18 @@
   ③ 台端离线时出票保持 pending、恢复后自动结清；
   ④ 同票重送查回首次结果、旧回执晚到不能改写既成结果；⑤ 写请求幂等。
 
+场景三（夹具未到拆卸步时完成换夹）：
+  持有组两只 X 都夹到第 2 步；第 1 步完成后其中一只报障（仍夹持）。发放员
+  签换夹票把故障旧件换成同台同类替换件：台端整笔成功 → 旧件在该台隔离、
+  替换件由原组持有并接续第 2 步的拆卸约束，组进度不变；第 2 步照常完成、
+  归还可用件，隔离旧件经该台按维修单确认放行。
+
+场景四（换夹回包未到时替换件也被报障）：
+  换夹票因 drop_reply 挂 pending，替换件随后被报障。后台自动查回证实换夹
+  完成后，替换件仍接续拆卸约束但保持停用（不能用于工序确认）；再按同样规则
+  把它换成另一只可用件，两件隔离件分别按各自维修单放行——说明停用件可通过
+  换夹与退还隔离绕开，而可行路径绝不依赖尚未核实的检修。
+
 运行：python3 -I demo.py
 """
 from __future__ import annotations
@@ -116,6 +128,19 @@ def wait_ticket(burl, tid, want, timeout=12):
         time.sleep(0.2)
     raise AssertionError("ticket %s 未在时限内变为 %s（最后状态 %s）"
                          % (tid, want, last))
+
+
+def wait_repair(burl, rid, want, timeout=12):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        _, st = http("GET", burl + "/state")
+        last = st["repairs"][rid]["status"]
+        if last == want:
+            return st["repairs"][rid]
+        time.sleep(0.2)
+    raise AssertionError("repair %s 未在时限内变为 %s（最后状态 %s）"
+                         % (rid, want, last))
 
 
 def steps_xy():
@@ -379,16 +404,226 @@ def scenario_two(procs: Processes):
         procs.stop(p)
 
 
+def _start_workshop(procs, work, fixture_list):
+    """起两台与后台，按给定夹具清单做 setup；返回 (后台 URL, A 台 URL, B 台 URL)。"""
+    aport_p, bport_p, backend_port = free_port(), free_port(), free_port()
+    procs.start("station.py", "--id", "A", "--port", str(aport_p),
+                "--data", work)
+    procs.start("station.py", "--id", "B", "--port", str(bport_p),
+                "--data", work)
+    procs.start("backend.py", "--port", str(backend_port), "--data", work)
+    burl = "http://127.0.0.1:%d" % backend_port
+    wait_ready(burl + "/health")
+    time.sleep(0.3)
+    http("POST", burl + "/setup", {
+        "stations": {"A": {"port": aport_p}, "B": {"port": bport_p}},
+        "fixtures": fixture_list})
+    return burl, "http://127.0.0.1:%d" % aport_p, \
+        "http://127.0.0.1:%d" % bport_p
+
+
+def steps_x_two_clamped():
+    """两道工序：每步需 2 只 X；第 1 步两只都夹到第 2 步完成。"""
+    return [
+        [{"name": "clamp", "need": {"X": 2},
+          "clamp": [{"category": "X", "qty": 2, "until_step": 2}]}],
+        [{"name": "release", "need": {"X": 2}, "clamp": []}],
+    ]
+
+
+def scenario_three(procs: Processes):
+    banner("场景三：夹具未到拆卸步时完成换夹")
+    work = tempfile.mkdtemp(prefix="fw_demo3_")
+    fx = [{"id": "X1", "category": "X", "home": "A"},
+          {"id": "X2", "category": "X", "home": "B"},
+          {"id": "X3", "category": "X", "home": "B"}]
+    burl, ast, bst = _start_workshop(procs, work, fx)
+    http("POST", burl + "/groups", {"gid": "G1",
+                                    "steps": steps_x_two_clamped()})
+
+    print("\n-- G1 从 A 取 X1、从 B 取 X2，确认第 1 步（两只夹到第 2 步）")
+    _, r1 = http("POST", burl + "/tickets", {
+        "gid": "G1", "station": "A", "take_ids": ["X1"],
+        "take_release": {"X1": 2}})
+    _, r2 = http("POST", burl + "/tickets", {
+        "gid": "G1", "station": "B", "take_ids": ["X2"],
+        "take_release": {"X2": 2}})
+    http("POST", burl + "/confirm", {
+        "gid": "G1", "method_index": 0, "use_fids": ["X1", "X2"],
+        "clamp_extend": [{"fixture": "X1", "until_step": 2},
+                         {"fixture": "X2", "until_step": 2}]})
+    _, st = http("GET", burl + "/state")
+    print("   进度", st["groups"]["G1"]["progress"],
+          "；X1/X2 拆卸步均为", st["fixtures"]["X1"]["release_step"])
+
+    print("-- 报障 X1（仍在 G1 手里、仍夹持，未到拆卸步）")
+    _, rep = http("POST", burl + "/faults", {"fixture": "X1"})
+    rid = rep["repair_id"]
+    print("   维修单", rid, "；X1 faulty =", True,
+          "usable =", "？（见 /state）")
+    _, st = http("GET", burl + "/state")
+    assert st["fixtures"]["X1"]["faulty"] is True
+    assert st["fixtures"]["X1"]["usable"] is False
+    assert st["fixtures"]["X1"]["location"] == ["group", "G1"]
+
+    print("-- 签换夹票：故障旧件 X1 -> B 台同类可用 X3")
+    code, err = http("POST", burl + "/tickets", {
+        "gid": "G1", "station": "B", "return_ids": ["X1"]},
+        expect_error=True)
+    print("   直接退 X1 被拒（仍夹持）：HTTP", code, err["error"])
+    assert code == 409 and err["error"] == "fixture_still_clamped"
+    _, sw = http("POST", burl + "/swaps", {
+        "gid": "G1", "station": "B",
+        "old_fixture": "X1", "new_fixture": "X3"})
+    assert sw["ticket"]["status"] == "success", sw
+    _, st = http("GET", burl + "/state")
+    print("   换夹成功：X1 已核实去向", st["fixtures"]["X1"]["verified_location"],
+          "；X3 归 G1、release_step =",
+          st["fixtures"]["X3"]["release_step"],
+          "；组进度仍为", st["groups"]["G1"]["progress"])
+    assert st["fixtures"]["X1"]["verified_location"] == ["isolation", "B"]
+    assert st["fixtures"]["X3"]["location"] == ["group", "G1"]
+    assert st["fixtures"]["X3"]["release_step"] == 2  # 接续旧件拆卸步
+    assert st["groups"]["G1"]["progress"] == 1        # 组进度不变
+    assert st["fixtures"]["X1"]["faulty"] is True     # 换夹不解除故障
+
+    print("\n-- 换夹后第 2 步照常完成（X2 + X3），归还可用件")
+    _, cf = http("POST", burl + "/confirm", {
+        "gid": "G1", "method_index": 0, "use_fids": ["X2", "X3"],
+        "clamp_extend": []})
+    assert cf["progress"] == 2
+    for fid in ("X2", "X3"):
+        _, rt = http("POST", burl + "/tickets", {
+            "gid": "G1", "station": "B", "return_ids": [fid]})
+        assert rt["ticket"]["status"] == "success"
+
+    print("\n-- 隔离中的 X1 由实际隔离台 B 按维修单确认放行")
+    _, rr = http("POST", burl + "/repairs/confirm", {
+        "repair_id": rid, "station": "B"})
+    assert rr["repair"]["status"] == "success"
+    _, st = http("GET", burl + "/state")
+    assert st["fixtures"]["X1"]["usable"] is True
+    assert st["fixtures"]["X1"]["faulty"] is False
+    print("   X1 放行：faulty =", st["fixtures"]["X1"]["faulty"],
+          "usable =", st["fixtures"]["X1"]["usable"],
+          "location =", st["fixtures"]["X1"]["location"])
+    print("   G1 状态:", st["groups"]["G1"]["status"])
+
+    shutil.rmtree(work, ignore_errors=True)
+    for p in list(procs.procs):
+        procs.stop(p)
+
+
+def scenario_four(procs: Processes):
+    banner("场景四：换夹回包未到时替换件也被报障，再换夹并分别放行")
+    work = tempfile.mkdtemp(prefix="fw_demo4_")
+    fx = [{"id": "X1", "category": "X", "home": "A"},
+          {"id": "X2", "category": "X", "home": "B"},
+          {"id": "X3", "category": "X", "home": "B"},
+          {"id": "X4", "category": "X", "home": "B"}]
+    burl, ast, bst = _start_workshop(procs, work, fx)
+    http("POST", burl + "/groups", {"gid": "G1",
+                                    "steps": steps_x_two_clamped()})
+    http("POST", burl + "/tickets", {
+        "gid": "G1", "station": "A", "take_ids": ["X1"],
+        "take_release": {"X1": 2}})
+    http("POST", burl + "/tickets", {
+        "gid": "G1", "station": "B", "take_ids": ["X2"],
+        "take_release": {"X2": 2}})
+    http("POST", burl + "/confirm", {
+        "gid": "G1", "method_index": 0, "use_fids": ["X1", "X2"],
+        "clamp_extend": [{"fixture": "X1", "until_step": 2},
+                         {"fixture": "X2", "until_step": 2}]})
+    _, rep1 = http("POST", burl + "/faults", {"fixture": "X1"})
+    rid1 = rep1["repair_id"]
+
+    print("\n-- B 台切 drop_reply：换夹票已执行落盘但回包丢失")
+    http("POST", bst + "/mode", {"mode": "drop_reply"})
+    _, sw = http("POST", burl + "/swaps", {
+        "gid": "G1", "station": "B",
+        "old_fixture": "X1", "new_fixture": "X3"})
+    tid = sw["ticket"]["id"]
+    assert sw["ticket"]["status"] == "pending"
+    print("   换夹票", tid, "->", sw["ticket"]["status"],
+          "（delivery =", sw.get("delivery"), "）")
+
+    print("-- 回包未到时替换件 X3 也被报障")
+    _, rep2 = http("POST", burl + "/faults", {"fixture": "X3"})
+    rid2 = rep2["repair_id"]
+    print("   维修单", rid2, "已开；故障立即生效，不改变实物去向")
+    _, st = http("GET", burl + "/state")
+    assert st["fixtures"]["X3"]["faulty"] is True
+
+    print("-- 恢复链路，后台持原换夹票查回：台端证实换夹已完成")
+    http("POST", bst + "/mode", {"mode": "normal"})
+    settled = wait_ticket(burl, tid, "success")
+    _, st = http("GET", burl + "/state")
+    print("   ", tid, "->", settled["status"],
+          "；X3 现归 G1、release_step =",
+          st["fixtures"]["X3"]["release_step"],
+          "但 faulty =", st["fixtures"]["X3"]["faulty"])
+    # 替换件接续拆卸约束，但保持停用
+    assert st["fixtures"]["X3"]["location"] == ["group", "G1"]
+    assert st["fixtures"]["X3"]["release_step"] == 2
+    assert st["fixtures"]["X3"]["faulty"] is True
+    assert st["fixtures"]["X1"]["verified_location"] == ["isolation", "B"]
+    code, err = http("POST", burl + "/confirm", {
+        "gid": "G1", "method_index": 0, "use_fids": ["X2", "X3"]},
+        expect_error=True)
+    print("   用停用替换件确认第 2 步被拒：HTTP", code, err["error"])
+    assert code == 409 and err["error"] == "fixture_faulty"
+
+    print("\n-- 按同样规则再换夹：故障 X3 -> 可用 X4")
+    _, sw2 = http("POST", burl + "/swaps", {
+        "gid": "G1", "station": "B",
+        "old_fixture": "X3", "new_fixture": "X4"})
+    assert sw2["ticket"]["status"] == "success"
+    _, st = http("GET", burl + "/state")
+    print("   X3 已核实去向", st["fixtures"]["X3"]["verified_location"],
+          "；X4 接续 release_step =",
+          st["fixtures"]["X4"]["release_step"])
+    assert st["fixtures"]["X3"]["verified_location"] == ["isolation", "B"]
+    assert st["fixtures"]["X4"]["location"] == ["group", "G1"]
+    assert st["fixtures"]["X4"]["release_step"] == 2
+
+    print("\n-- 第 2 步用可用的 X2、X4 完成，归还后分别放行两件隔离件")
+    _, cf = http("POST", burl + "/confirm", {
+        "gid": "G1", "method_index": 0, "use_fids": ["X2", "X4"],
+        "clamp_extend": []})
+    assert cf["progress"] == 2
+    for fid in ("X2", "X4"):
+        http("POST", burl + "/tickets", {
+            "gid": "G1", "station": "B", "return_ids": [fid]})
+    for rid in (rid1, rid2):
+        _, rr = http("POST", burl + "/repairs/confirm", {
+            "repair_id": rid, "station": "B"})
+        assert rr["repair"]["status"] == "success"
+        wait_repair(burl, rid, "success")
+    _, st = http("GET", burl + "/state")
+    assert st["fixtures"]["X1"]["usable"] is True
+    assert st["fixtures"]["X3"]["usable"] is True
+    print("   X1/X3 均已放行可用；G1 状态:", st["groups"]["G1"]["status"])
+    assert st["groups"]["G1"]["status"] == "done"
+
+    shutil.rmtree(work, ignore_errors=True)
+    for p in list(procs.procs):
+        procs.stop(p)
+
+
 def main():
     procs = Processes()
     try:
         scenario_one(procs)
         scenario_two(procs)
+        scenario_three(procs)
+        scenario_four(procs)
     finally:
         procs.cleanup()
     banner("全部断言通过")
     print(" 场景一：互相等夹具的出票在准入判定中被拒，正常路径可全部办完归还。")
     print(" 场景二：丢回包/离线/重启均凭原票号查回；重送幂等、矛盾回执不改判。")
+    print(" 场景三：未到拆卸步完成换夹，旧件隔离、新件接续拆卸、组进度不变。")
+    print(" 场景四：换夹回包未到时替换件报障，接续拆卸但停用、可再换夹、分别放行。")
 
 
 if __name__ == "__main__":

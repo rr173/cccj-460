@@ -24,8 +24,10 @@ import planner  # noqa: E402
 def ref_solve(world, node_budget=120_000):
     """不做业务剪枝的 BFS（仅保留动作合法性），用于交叉验证。
 
-    参考实现刻意放宽：可借任意柜存、可还任一台。超出节点预算时抛出
+    参考实现刻意放宽：可借任意可用柜存、可还任一台。超出节点预算时抛出
     RuntimeError，由调用方缩小实例重试，绝不静默当成不可行。
+    故障件（faulty）不参与装夹、不可借出；归还的故障件进入隔离集合，隔离
+    集合只增不减（作为状态的一部分）。
     """
     fixtures = world["fixtures"]
     groups = world["groups"]
@@ -34,20 +36,23 @@ def ref_solve(world, node_budget=120_000):
     nsteps = {g: len(groups[g]["steps"]) for g in gids}
     home = {f: fixtures[f]["home"] for f in fid_list}
     cat = {f: fixtures[f]["category"] for f in fid_list}
+    faulty = {f for f, v in world.get("faulty", {}).items() if v}
+    iso0 = tuple(sorted(f for f, v in world.get("isolated", {}).items() if v))
     loc0 = tuple((f,) + tuple(world["holding"][f]) for f in fid_list)
     rel0 = tuple(sorted(world.get("release", {}).items()))
     pr0 = tuple(sorted((g, groups[g].get("progress", 0)) for g in gids))
-    start = (loc0, rel0, pr0)
+    start = (loc0, rel0, pr0, iso0)
 
     def parse(stt):
         # 统一成 tuple，保证与邻居生成的键类型一致
         loc = {a: (b, c) for a, b, c in stt[0]}
         rel = {k: v for k, v in stt[1]}
         pr = {k: v for k, v in stt[2]}
-        return loc, rel, pr
+        iso = set(stt[3])
+        return loc, rel, pr, iso
 
     def goal(stt):
-        loc, _, pr = parse(stt)
+        loc, _, pr, _ = parse(stt)
         return all(pr[g] == nsteps[g] for g in gids) and \
             all(loc[f][0] == "station" for f in fid_list)
 
@@ -61,30 +66,35 @@ def ref_solve(world, node_budget=120_000):
             raise RuntimeError("参考 BFS 超出节点预算")
         if goal(stt):
             return True
-        loc, rel, pr = parse(stt)
+        loc, rel, pr, iso = parse(stt)
         # 全量候选动作
-        for nxt in _ref_neighbors(loc, rel, pr, groups, gids, nsteps,
-                                  fid_list, cat, home):
+        for nxt in _ref_neighbors(loc, rel, pr, iso, groups, gids, nsteps,
+                                  fid_list, cat, home, faulty):
             if nxt not in seen:
                 seen.add(nxt)
                 q.append(nxt)
     return False
 
 
-def _ref_neighbors(loc, rel, pr, groups, gids, nsteps, fid_list, cat, home):
-    held = {g: [f for f in fid_list if loc[f] == ("group", g)] for g in gids}
-    # confirm（全枚举装夹，包含无需求剪枝）
+def _ref_neighbors(loc, rel, pr, iso, groups, gids, nsteps, fid_list, cat,
+                   home, faulty):
+    held = {g: [f for f in fid_list if loc[f] == ("group", g)
+                and f not in iso] for g in gids}
+    # confirm（全枚举装夹，包含无需求剪枝；故障件不参与装夹）
     for g in gids:
         p = pr[g]
         if p >= nsteps[g]:
             continue
         hc = {}
         for f in held[g]:
+            if f in faulty:
+                continue
             hc[cat[f]] = hc.get(cat[f], 0) + 1
         for method in groups[g]["steps"][p]:
             if any(hc.get(c, 0) < q for c, q in method["need"].items()):
                 continue
-            pools = {c: [f for f in held[g] if cat[f] == c]
+            pools = {c: [f for f in held[g]
+                         if cat[f] == c and f not in faulty]
                      for c in method["need"]}
             choices = [list(itertools.combinations(pools[c], q))
                        for c, q in sorted(method["need"].items())]
@@ -100,10 +110,11 @@ def _ref_neighbors(loc, rel, pr, groups, gids, nsteps, fid_list, cat, home):
                     # confirm 不改变夹具去向，loc 保持原样
                     yield (tuple((f, loc[f][0], loc[f][1]) for f in fid_list),
                            tuple(sorted(nrel.items())),
-                           tuple(sorted(npr.items())))
-    # take：任何台上、任何组后续用得到或用不到都允许（参考实现从宽）
+                           tuple(sorted(npr.items())),
+                           tuple(sorted(iso)))
+    # take：任何台可用柜存、任何组后续用得到或用不到都允许（参考实现从宽）
     for f in fid_list:
-        if loc[f][0] != "station":
+        if loc[f][0] != "station" or f in faulty or f in iso:
             continue
         for g in gids:
             if pr[g] >= nsteps[g]:
@@ -113,8 +124,8 @@ def _ref_neighbors(loc, rel, pr, groups, gids, nsteps, fid_list, cat, home):
             nrel = dict(rel)
             nrel[f] = pr[g] + 1
             yield (_loc_key(nloc), tuple(sorted(nrel.items())),
-                   tuple(sorted(pr.items())))
-    # return：任何到步可拆的夹具，可还任一台（参考实现从宽）
+                   tuple(sorted(pr.items())), tuple(sorted(iso)))
+    # return：任何到步可拆的夹具，可还任一台（参考实现从宽）；故障件进隔离
     stations = sorted({home[f] for f in fid_list})
     for g in gids:
         for f in held[g]:
@@ -126,8 +137,34 @@ def _ref_neighbors(loc, rel, pr, groups, gids, nsteps, fid_list, cat, home):
                 nloc[f] = ("station", sid)
                 nrel = dict(rel)
                 nrel.pop(f, None)
+                niso = set(iso)
+                if f in faulty:
+                    niso.add(f)
                 yield (_loc_key(nloc), tuple(sorted(nrel.items())),
-                       tuple(sorted(pr.items())))
+                       tuple(sorted(pr.items())), tuple(sorted(niso)))
+    # swap：故障旧件仍夹持时，用某台同类可用件替换（旧件进该台隔离）
+    for g in gids:
+        for old in held[g]:
+            if old not in faulty:
+                continue
+            r = rel.get(old)
+            if r is None or r <= pr[g]:
+                continue
+            for new in fid_list:
+                if loc[new][0] != "station" or cat[new] != cat[old]:
+                    continue
+                if new in faulty or new in iso:
+                    continue
+                sid = loc[new][1]
+                nloc = dict(loc)
+                nloc[old] = ("station", sid)
+                nloc[new] = ("group", g)
+                nrel = dict(rel)
+                nrel.pop(old, None)
+                nrel[new] = r
+                niso = set(iso) | {old}
+                yield (_loc_key(nloc), tuple(sorted(nrel.items())),
+                       tuple(sorted(pr.items())), tuple(sorted(niso)))
 
 
 def _ref_clamp(used, specs, cat):
@@ -212,8 +249,19 @@ def random_world(rng):
                 release[fid] = rng.randint(1, max(1, groups[g]["progress"]))
         else:
             holding[fid] = ("station", info["home"])
+    # 随机故障：组持有或柜中件都可能带故障（另有少数已在隔离区）
+    faulty = {}
+    isolated = {}
+    for fid in fixtures:
+        if rng.random() < 0.18:
+            faulty[fid] = True
+        if holding[fid][0] == "station" and rng.random() < 0.12:
+            isolated[fid] = True
+            # 已在隔离区的件必须同时停用，才符合“隔离非可用柜存”的语义
+            faulty[fid] = True
     return {"fixtures": fixtures, "stations": stations,
-            "groups": groups, "holding": holding, "release": release}
+            "groups": groups, "holding": holding, "release": release,
+            "faulty": faulty, "isolated": isolated}
 
 
 def simulate(world, actions):
@@ -222,26 +270,45 @@ def simulate(world, actions):
     loc = dict(world["holding"])
     rel = dict(world["release"])
     pr = {g: d["progress"] for g, d in world["groups"].items()}
+    faulty = {f for f, v in world.get("faulty", {}).items() if v}
+    iso = {f for f, v in world.get("isolated", {}).items() if v}
     for a in actions:
         if a["type"] == "confirm":
             g = a["group"]
             for fids in a["use"].values():
                 for f in fids:
                     assert loc[f] == ("group", g), ("use not held", a)
+                    assert f not in faulty, ("use faulty", a)
             pr[g] += 1
             for f, u in a["extend"].items():
                 rel[f] = max(rel.get(f, 0), u)
         elif a["type"] == "take":
             f, g, sid = a["fixture"], a["group"], a["station"]
             assert loc[f] == ("station", sid), ("take mismatch", a)
+            assert f not in faulty and f not in iso, ("take unusable", a)
             loc[f] = ("group", g)
             rel[f] = a["release_step"]
+        elif a["type"] == "swap":
+            old, new, sid = a["old_fixture"], a["new_fixture"], a["station"]
+            g = a["group"]
+            assert loc[old] == ("group", g), ("swap old not held", a)
+            assert old in faulty, ("swap old not faulty", a)
+            assert loc[new] == ("station", sid), ("swap new mismatch", a)
+            assert new not in faulty and new not in iso, ("swap new unusable", a)
+            loc[old] = ("station", sid)
+            iso.add(old)
+            rel.pop(old, None)
+            loc[new] = ("group", g)
+            rel[new] = a["release_step"]
         else:
             f, sid = a["fixture"], a["station"]
             assert loc[f][0] == "group", ("return not held", a)
             assert rel.get(f, 10**9) <= pr[loc[f][1]], ("return clamped", a)
             loc[f] = ("station", sid)
             rel.pop(f, None)
+            if a.get("isolate"):
+                assert f in faulty, ("isolate non-faulty", a)
+                iso.add(f)
     done = all(pr[g] == len(world["groups"][g]["steps"]) for g in pr)
     returned = all(w[0] == "station" for w in loc.values())
     return done and returned
@@ -370,6 +437,83 @@ def test_alternative_methods():
     print("规则测试：多等效做法中选到可行做法 ✓")
 
 
+def test_faulty_not_usable_and_isolated_on_return():
+    """故障件不能装夹；到拆卸步后归还进入隔离区，不会被当作可用件。"""
+    world = {
+        "fixtures": {"F1": {"category": "X", "home": "A"},
+                     "F2": {"category": "X", "home": "A"}},
+        "stations": ["A", "B"],
+        "groups": {"G1": {"progress": 0, "steps": [
+            [{"need": {"X": 1}, "clamp": []}],
+            [{"need": {"X": 1}, "clamp": []}]]}},
+        "holding": {"F1": ("group", "G1"), "F2": ("group", "G1")},
+        "release": {"F1": 1, "F2": 2},
+        "faulty": {"F1": True},
+    }
+    res = planner.solve(world)
+    assert res["feasible"]
+    # F1 是故障件，不能被选作装夹；确认必须用 F2
+    for a in res["actions"]:
+        if a["type"] == "confirm":
+            assert "F1" not in [f for fids in a["use"].values() for f in fids]
+    # F1 到拆卸步后作为故障件归还进隔离区
+    ret_f1 = [a for a in res["actions"]
+              if a["type"] == "return" and a["fixture"] == "F1"]
+    assert ret_f1 and ret_f1[0]["isolate"] is True
+    print("规则测试：故障件不参与装夹，到拆卸步后作为故障件归还隔离 ✓")
+
+
+def test_clamped_faulty_never_early_returned_and_isolated():
+    """夹持中的故障件不得提前归还；到拆卸步后归还即进隔离区。"""
+    world = {
+        "fixtures": {"F1": {"category": "X", "home": "A"},
+                     "F2": {"category": "X", "home": "B"},
+                     "F3": {"category": "X", "home": "B"}},
+        "stations": ["A", "B"],
+        "groups": {"G1": {"progress": 0, "steps": [
+            [{"need": {"X": 1},
+              "clamp": [{"category": "X", "qty": 1, "until_step": 2}]}],
+            [{"need": {"X": 1}, "clamp": []}]]}},
+        "holding": {"F1": ("group", "G1"),
+                    "F2": ("station", "B"), "F3": ("station", "B")},
+        "release": {"F1": 2},
+        "faulty": {"F1": True},
+    }
+    res = planner.solve(world)
+    assert res["feasible"]
+    step = 0
+    for a in res["actions"]:
+        if a["type"] == "confirm":
+            step += 1
+        if a["type"] == "return" and a["fixture"] == "F1":
+            assert step >= 2, "故障件 F1 在拆卸步前被归还"
+            assert a["isolate"] is True
+        if a["type"] == "swap" and a["old_fixture"] == "F1":
+            assert a["release_step"] == 2, "换夹未接续旧件拆卸步"
+    assert any(a["type"] == "return" and a["fixture"] == "F1"
+               and a["isolate"] for a in res["actions"])
+    print("规则测试：故障件不能装夹，且夹持中不得提前归还、到位后退入隔离 ✓")
+
+
+def test_unverified_repair_never_relied_on():
+    """隔离中的故障件即使“将要”检修合格，也不算可用——无解即无解。"""
+    world = {
+        "fixtures": {"F1": {"category": "X", "home": "A"},
+                     "F2": {"category": "Y", "home": "B"}},
+        "stations": ["A", "B"],
+        "groups": {"G1": {"progress": 0, "steps": [
+            [{"need": {"X": 1, "Y": 1}, "clamp": []}]]}},
+        # F1 已报障并被隔离：不可用
+        "holding": {"F1": ("station", "A"), "F2": ("station", "B")},
+        "release": {},
+        "faulty": {"F1": True},
+        "isolated": {"F1": True},
+    }
+    res = planner.solve(world)
+    assert not res["feasible"]  # 需要 X、Y，X 停用，所以不可行
+    print("规则测试：未核实的检修不作为可用状态，停用件无法完成工序 ✓")
+
+
 if __name__ == "__main__":
     ok = True
     ok &= test_against_reference()
@@ -377,5 +521,8 @@ if __name__ == "__main__":
     test_hard_deadlock()
     test_goal_requires_actual_return()
     test_alternative_methods()
+    test_faulty_not_usable_and_isolated_on_return()
+    test_clamped_faulty_never_early_returned_and_isolated()
+    test_unverified_repair_never_relied_on()
     print("\n全部测试通过。")
     sys.exit(0 if ok else 1)
