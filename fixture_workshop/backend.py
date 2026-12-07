@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import planner  # noqa: E402
 import trace as tracemod  # noqa: E402  可追溯展品交付（使用期/接触/通知/复检/交付）
+import deposit as depositmod  # noqa: E402  赞助方押金担保与结算（本地台账）
 
 
 # ---------------------------------------------------------------- 台账状态
@@ -52,6 +53,9 @@ class Backend:
                 self.state = json.load(f)
             # 升级前旧台账：补追溯结构，旧组标记不在追溯范围（不补造接触）
             migrated = tracemod.migrate_if_needed(self.state)
+            # 押金担保结构同样只增不造：旧组无 guarantee_account，照旧办理
+            if depositmod.migrate_if_needed(self.state):
+                migrated = True
         if migrated:
             self.save()
 
@@ -67,7 +71,12 @@ class Backend:
                 "trace_seq": 0,
                 "tenures": {}, "tenure_current": {}, "exhibits": {},
                 "contacts": {}, "confirms": {}, "notices": {},
-                "reinspections": {}, "deliveries": {}}
+                "reinspections": {}, "deliveries": {},
+                # 赞助方押金担保：担保账户 / 担保笔 / 赔款结论 / 面额变更日志
+                "deposit_schema": depositmod.DEPOSIT_SCHEMA,
+                "deposit_seq": 0,
+                "deposit_accounts": {}, "deposit_bonds": {},
+                "deposit_claims": {}, "deposit_face_log": []}
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -291,6 +300,9 @@ def settle_ticket(st, t: dict, receipt: dict):
     decision = receipt["decision"]
     if decision == "success":
         apply_ticket_success(st, t)
+        # 押金担保与票 success 同一变更：核实旧担保归还/换下并按条件结算、
+        # 为本次取用/换入按出票面额快照成立新担保（void 不动押金台账）
+        depositmod.on_ticket_success(st, t)
     # void：整笔未办，台账不变
     t["status"] = decision
     t["receipt"] = receipt
@@ -515,7 +527,16 @@ def cmd_setup(be: Backend, body: dict) -> dict:
         if not cat or home not in st["stations"]:
             raise HttpError(400, "bad_fixture_registration", fixture=item)
         seen_f.add(fid)
-        st["fixtures"][fid] = {"category": cat, "home": home}
+        info = {"category": cat, "home": home}
+        # 兼容在登记时直接给出押金面额（整数分 >0）；财务事后仍可用
+        # POST /deposit/fixtures 调整，调整只影响之后出票的快照
+        face = item.get("deposit_cents", item.get("deposit_face_cents"))
+        if face is not None:
+            if not depositmod.valid_face(face):
+                raise HttpError(400, "bad_deposit_amount", fixture=fid,
+                                detail="夹具押金面额必须是大于零的整数分")
+            info["deposit_cents"] = int(face)
+        st["fixtures"][fid] = info
         st["location"][fid] = ["station", home]
     st["initialized"] = True
     # 每只夹具自登记起拥有第 1 个使用期（旧期保留、检修核实后更替）
@@ -573,8 +594,19 @@ def cmd_add_group(be: Backend, body: dict) -> dict:
         if ex.get("exhibit_id") == exhibit_id and other_gid != gid:
             raise HttpError(409, "exhibit_exists", exhibit_id=exhibit_id,
                             gid=other_gid)
+    # 新组可选用一个赞助方担保账户（多组共用同一账户）；不选则按原方式办理。
+    # 账户必须已由财务建立（入款/面额均由财务随后或事先登记）。
+    guarantee_account = body.get("guarantee_account") or body.get("deposit_account")
+    if guarantee_account is not None:
+        if not isinstance(guarantee_account, str) or not guarantee_account.strip():
+            raise HttpError(400, "bad_guarantee_account")
+        guarantee_account = guarantee_account.strip()
+        if guarantee_account not in st.get("deposit_accounts", {}):
+            raise HttpError(404, "unknown_deposit_account",
+                            account_id=guarantee_account)
     st["groups"][gid] = {"steps": steps, "progress": 0, "status": "active",
-                         "traceable": True, "exhibit_id": exhibit_id}
+                         "traceable": True, "exhibit_id": exhibit_id,
+                         "guarantee_account": guarantee_account}
     st["exhibits"][gid] = {"gid": gid, "exhibit_id": exhibit_id,
                            "name": exhibit_name.strip() or exhibit_id,
                            "traceable": True, "legacy": False,
@@ -582,7 +614,8 @@ def cmd_add_group(be: Backend, body: dict) -> dict:
     require_combo_ok(st)  # 受理后所有已受理组仍须能全部做完并退齐；拒绝由 HTTP 层回滚
     be.save()
     return {"ok": True, "gid": gid, "exhibit_id": exhibit_id,
-            "exhibit_name": st["exhibits"][gid]["name"], "steps": len(steps)}
+            "exhibit_name": st["exhibits"][gid]["name"], "steps": len(steps),
+            "guarantee_account": guarantee_account}
 
 
 def _refresh_group_status(st, gid):
@@ -684,6 +717,10 @@ def cmd_issue_ticket(be: Backend, body: dict) -> dict:
     block = _group_pending(st, gid)
     if block:
         raise HttpError(409, "group_has_pending_ticket", ticket_id=block)
+    # 担保账户在受理组时确定，此后该组所有票的担保都归此账户
+    acct_id = g.get("guarantee_account")
+    if acct_id is not None and acct_id not in st.get("deposit_accounts", {}):
+        raise HttpError(409, "unknown_deposit_account", account_id=acct_id)
     take = list(body.get("take_ids", []))
     ret = list(body.get("return_ids", []))
     if not take and not ret:
@@ -695,6 +732,7 @@ def cmd_issue_ticket(be: Backend, body: dict) -> dict:
     take_release = body.get("take_release", {})
     if not isinstance(take_release, dict):
         raise HttpError(400, "bad_take_release")
+    deposit_faces: dict[str, int] = {}
     for fid in take:
         if fid not in st["fixtures"]:
             raise HttpError(400, "unknown_fixture", fixture=fid)
@@ -715,6 +753,14 @@ def cmd_issue_ticket(be: Backend, body: dict) -> dict:
         k = take_release.get(fid)
         if not isinstance(k, int) or not (p + 1 <= k <= nsteps):
             raise HttpError(400, "bad_take_release_step", fixture=fid)
+        if acct_id is not None:
+            # 选用担保的组只能取用已设置正整数押金面额的夹具；面额在出票时
+            # 快照进票，担保按此金额成立，事后改额不影响本笔。
+            face = st["fixtures"][fid].get("deposit_cents")
+            if not depositmod.valid_face(face):
+                raise HttpError(409, "deposit_face_not_set", fixture=fid,
+                                detail="担保组只能取用已设置正整数押金面额的夹具")
+            deposit_faces[fid] = int(face)
     for fid in ret:
         if fid not in st["fixtures"]:
             raise HttpError(400, "unknown_fixture", fixture=fid)
@@ -737,10 +783,16 @@ def cmd_issue_ticket(be: Backend, body: dict) -> dict:
               "take_release": take_release,
               "isolate_ids": isolate_ids,
               "status": "pending", "receipt": None, "created_at": time.time()}
+    if acct_id is not None:
+        ticket["guarantee_account"] = acct_id
+        ticket["deposit_faces"] = deposit_faces
     # 纯退还故障件：票面本身不依赖后续完工，不因“当前无法完工”而拒绝
     pure_fault_return = (not take and ret and len(isolate_ids) == len(ret))
     if not pure_fault_return:
         require_combo_ok(st, extra_ticket=ticket)
+    # 押金全组合资金准入：任一结果组合下账户都须覆盖应扣赔款+仍留担保；
+    # 资金不足在此拒绝，票不落账、不投递台端。
+    deposit_guard = depositmod.check_ticket_funds(st, ticket)
     st["tickets"][tid] = ticket
     be.save()  # 投递前先落盘，保证重启后仍持原票查回
 
@@ -757,6 +809,13 @@ def cmd_issue_ticket(be: Backend, body: dict) -> dict:
         delivery_error = obj.get("error") if obj else delivery_error
     be.save()
     out = {"ok": True, "ticket": _public_ticket(st, tid)}
+    if deposit_guard is not None:
+        out["deposit_guard"] = {
+            "account_id": acct_id,
+            "worst_obligation_cents": deposit_guard["worst_obligation_cents"],
+            "worst_outcomes": deposit_guard["worst_outcomes"],
+            "safe_refundable_cents": deposit_guard["safe_refundable_cents"],
+            "scenarios": depositmod._combo_summary(deposit_guard["combos"])}
     if ticket["status"] == "pending":
         out["delivery"] = delivery_error or "pending_reconcile"
     return out
@@ -914,13 +973,34 @@ def cmd_swap(be: Backend, body: dict) -> dict:
         raise HttpError(409, "fixture_in_pending_ticket", fixture=old
                         if _fixture_busy_in_pending(st, old) else new,
                         ticket_id=busy)
+    # 担保组换夹：换入件同样只能是有面额夹具（出票快照）；故障旧件必须对应
+    # 一笔尚未核实换下的原担保，换夹成功时由该票核实其“换下”。
+    acct_id = g.get("guarantee_account")
+    deposit_face_new = None
+    if acct_id is not None:
+        if acct_id not in st.get("deposit_accounts", {}):
+            raise HttpError(409, "unknown_deposit_account", account_id=acct_id)
+        face = st["fixtures"][new].get("deposit_cents")
+        if not depositmod.valid_face(face):
+            raise HttpError(409, "deposit_face_not_set", fixture=new,
+                            detail="担保组换入的夹具也必须已设置正整数押金面额")
+        deposit_face_new = int(face)
+        if depositmod.find_open_bond(st, old, gid=gid,
+                                     account_id=acct_id) is None:
+            raise HttpError(409, "deposit_bond_missing_for_old", fixture=old,
+                            gid=gid, account_id=acct_id)
     tid = be.next_id("T")
     ticket = {"id": tid, "group": gid, "station": sid, "kind": "swap",
               "take_ids": [], "return_ids": [],
               "take_release": {}, "isolate_ids": [],
               "old_fixture": old, "new_fixture": new, "new_release": r,
               "status": "pending", "receipt": None, "created_at": time.time()}
+    if acct_id is not None:
+        ticket["guarantee_account"] = acct_id
+        ticket["deposit_face_new"] = deposit_face_new
+        ticket["deposit_faces"] = {new: deposit_face_new}
     require_combo_ok(st, extra_ticket=ticket)
+    deposit_guard = depositmod.check_ticket_funds(st, ticket)
     st["tickets"][tid] = ticket
     be.save()
     try:
@@ -932,6 +1012,13 @@ def cmd_swap(be: Backend, body: dict) -> dict:
     delivery_error = None if code == 200 else (obj or {}).get("error")
     be.save()
     out = {"ok": True, "ticket": _public_ticket(st, tid)}
+    if deposit_guard is not None:
+        out["deposit_guard"] = {
+            "account_id": acct_id,
+            "worst_obligation_cents": deposit_guard["worst_obligation_cents"],
+            "worst_outcomes": deposit_guard["worst_outcomes"],
+            "safe_refundable_cents": deposit_guard["safe_refundable_cents"],
+            "scenarios": depositmod._combo_summary(deposit_guard["combos"])}
     if ticket["status"] == "pending":
         out["delivery"] = delivery_error or "pending_reconcile"
     return out
@@ -1094,6 +1181,9 @@ def _public_ticket(st, tid):
     for k in ("isolate_ids", "old_fixture", "new_fixture", "new_release"):
         if t.get(k):
             out[k] = t[k]
+    for k in ("guarantee_account", "deposit_faces", "deposit_face_new"):
+        if t.get(k) is not None:
+            out[k] = t[k]
     return out
 
 
@@ -1107,6 +1197,7 @@ def cmd_state(be: Backend) -> dict:
         grp = where[1] if where and where[0] == "group" else None
         fixtures_view[fid] = {
             "category": info["category"], "home": info["home"],
+            "deposit_cents": info.get("deposit_cents"),
             "location": where,
             "verified_location": _loc_view(st, fid),
             "release_step": st["release"].get(fid),
@@ -1139,6 +1230,7 @@ def cmd_state(be: Backend) -> dict:
                             if w == ["group", gid]),
             "pending_ticket": _group_pending(st, gid),
             "traceable": g.get("traceable", True),
+            "guarantee_account": g.get("guarantee_account"),
             "exhibit_id": g.get("exhibit_id", ex.get("exhibit_id", gid)),
             "exhibit_name": ex.get("name"),
             "delivery_id": tracemod.delivery_for_gid(st, gid)["id"]
@@ -1185,6 +1277,8 @@ def cmd_state(be: Backend) -> dict:
                                             key=lambda kv: tracemod.id_num(kv[0]))},
         "exhibits": {gid: tracemod.exhibit_record_view(st, gid)
                      for gid in sorted(st.get("exhibits", {}))},
+        # ---- 赞助方押金担保与结算（明细见 /deposit/*） ----
+        "deposit": depositmod.summary_view(st),
     }
 
 
@@ -1492,6 +1586,210 @@ def cmd_get_exhibit(be: Backend, gid: str) -> dict:
     return tracemod.build_exhibit_view(st, gid)
 
 
+# ---------------------------------------------------------------- 押金担保
+#
+# 全部金额为整数分；款项只在本地台账登记。资金情景规则与视图计算在
+# deposit.py，这里只做 HTTP 入参校验、落账与响应组装。
+
+def _deposit_note(body: dict) -> str | None:
+    note = body.get("note")
+    return note if isinstance(note, str) and note.strip() else None
+
+
+def cmd_deposit_create_account(be: Backend, body: dict) -> dict:
+    """财务建立担保账户，可同时入一笔款（amount_cents）。"""
+    st = be.state
+    name = body.get("name") or body.get("sponsor_name") or body.get("account_name")
+    if name is not None and not isinstance(name, str):
+        raise HttpError(400, "bad_account_name")
+    sponsor = body.get("sponsor")
+    if sponsor is not None and not isinstance(sponsor, str):
+        raise HttpError(400, "bad_sponsor")
+    aid = depositmod.alloc(st, "DA")
+    acct = {"id": aid,
+            "name": (name.strip() if isinstance(name, str) and name.strip()
+                     else "赞助方担保账户 %s" % aid),
+            "sponsor": sponsor.strip() if isinstance(sponsor, str) and sponsor.strip()
+                       else None,
+            "created_at": time.time(), "fundings": [], "refunds": []}
+    st["deposit_accounts"][aid] = acct
+    initial = body.get("amount_cents", body.get("funding_cents"))
+    if initial is not None:
+        amount = depositmod.parse_cents(initial, field="amount_cents")
+        fid = depositmod.alloc(st, "FD")
+        acct["fundings"].append({"id": fid, "amount_cents": amount,
+                                 "at": time.time(), "note": _deposit_note(body),
+                                 "request_id": body.get("request_id")})
+    be.save()
+    return {"ok": True, "account": depositmod.account_view(st, aid)}
+
+
+def cmd_deposit_fund(be: Backend, body: dict) -> dict:
+    """财务为担保账户入款（整数分，大于零）。"""
+    st = be.state
+    aid = body.get("account_id") or body.get("account")
+    acct = st.get("deposit_accounts", {}).get(aid) if isinstance(aid, str) else None
+    if acct is None:
+        raise HttpError(404, "unknown_deposit_account", account_id=aid)
+    amount = depositmod.parse_cents(body.get("amount_cents"),
+                                    field="amount_cents")
+    fid = depositmod.alloc(st, "FD")
+    entry = {"id": fid, "amount_cents": amount, "at": time.time(),
+             "note": _deposit_note(body), "request_id": body.get("request_id")}
+    acct["fundings"].append(entry)
+    be.save()
+    return {"ok": True, "funding": entry,
+            "account": depositmod.account_view(st, aid)}
+
+
+def cmd_deposit_refund(be: Backend, body: dict) -> dict:
+    """财务退还可退余额；按全部未决票结果组合算足情景安全可退额后落账。"""
+    st = be.state
+    aid = body.get("account_id") or body.get("account")
+    acct = st.get("deposit_accounts", {}).get(aid) if isinstance(aid, str) else None
+    if acct is None:
+        raise HttpError(404, "unknown_deposit_account", account_id=aid)
+    amount = depositmod.parse_cents(body.get("amount_cents"),
+                                    field="amount_cents")
+    # 资金不足（含任一未决组合）在此抛 409，退款不落账
+    depositmod.check_refund(st, aid, amount)
+    rid = depositmod.alloc(st, "RF")
+    entry = {"id": rid, "amount_cents": amount, "at": time.time(),
+             "note": _deposit_note(body), "request_id": body.get("request_id")}
+    acct["refunds"].append(entry)
+    be.save()
+    return {"ok": True, "refund": entry,
+            "account": depositmod.account_view(st, aid)}
+
+
+def cmd_deposit_set_faces(be: Backend, body: dict) -> dict:
+    """给已登记夹具设置/更新押金面额（整数分，>0）；可批量 fixtures=[{id,amount_cents}]。"""
+    st = be.state
+    items = body.get("fixtures")
+    if items is None:
+        fid = body.get("fixture_id") or body.get("fixture")
+        amount = body.get("amount_cents", body.get("face_cents"))
+        items = [{"id": fid, "amount_cents": amount}]
+    if not isinstance(items, list) or not items:
+        raise HttpError(400, "need_fixtures")
+    updated = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise HttpError(400, "bad_fixture_face_item", item=item)
+        fid = item.get("id") or item.get("fixture_id") or item.get("fixture")
+        amount = item.get("amount_cents", item.get("face_cents"))
+        if fid not in st.get("fixtures", {}):
+            raise HttpError(404, "unknown_fixture", fixture=fid)
+        amount = depositmod.parse_cents(amount, field="amount_cents")
+        st["fixtures"][fid]["deposit_cents"] = amount
+        log_id = depositmod.alloc(st, "DF")
+        log = {"id": log_id, "fixture": fid, "amount_cents": amount,
+               "at": time.time(), "note": _deposit_note(body)}
+        st.setdefault("deposit_face_log", []).append(log)
+        updated.append({"fixture": fid, "deposit_cents": amount, "log_id": log_id})
+    be.save()
+    return {"ok": True, "fixtures": updated}
+
+
+def cmd_deposit_register_claim(be: Backend, body: dict) -> dict:
+    """对一笔已成立担保登记唯一一次最终赔款（0 ≤ amount ≤ 出票面额）。
+
+    若原件归还/换下已核实，登记即完成结算（扣赔款、解留款）；否则先挂赔款
+    结论等归还，票结清核实的同一变更里自动结算。
+    """
+    st = be.state
+    bid = body.get("guarantee_id") or body.get("bond_id")
+    b = st.get("deposit_bonds", {}).get(bid) if isinstance(bid, str) else None
+    if b is None:
+        raise HttpError(404, "unknown_deposit_bond", guarantee_id=bid)
+    amount = depositmod.parse_cents(body.get("amount_cents"), allow_zero=True,
+                                    field="amount_cents")
+    if amount > int(b["face_cents"]):
+        raise HttpError(409, "claim_amount_exceeds_face", guarantee_id=bid,
+                        amount_cents=amount, max_cents=b["face_cents"])
+    if b.get("status") == "settled" or b.get("claim") is not None:
+        raise HttpError(409, "claim_already_registered", guarantee_id=bid,
+                        claim=b.get("claim"), status=b.get("status"))
+    cid = depositmod.alloc(st, "CL")
+    claim = {"id": cid, "amount_cents": amount, "at": time.time(),
+             "note": _deposit_note(body),
+             "finance": (body.get("finance") if isinstance(body.get("finance"), str)
+                         else "finance")}
+    b["claim"] = claim
+    rec = {"id": cid, "bond_id": bid, "account_id": b["account_id"],
+           "gid": b["gid"], "fixture": b["fixture"],
+           "amount_cents": amount, "at": claim["at"], "note": claim["note"]}
+    st["deposit_claims"][cid] = rec
+    settled_now = depositmod.settle_if_ready(st, b)
+    be.save()
+    return {"ok": True, "claim": rec, "settled_now": settled_now,
+            "guarantee": depositmod.bond_view(st, b),
+            "account": depositmod.account_view(st, b["account_id"])}
+
+
+def cmd_deposit_analyze(be: Backend, body: dict) -> dict:
+    """返回某账户当前全部未决票的资金情景组合（不写账）。"""
+    st = be.state
+    aid = body.get("account_id") or body.get("account")
+    if aid not in st.get("deposit_accounts", {}):
+        raise HttpError(404, "unknown_deposit_account", account_id=aid)
+    return {"analysis": depositmod.scenario_analysis(st, aid)}
+
+
+def cmd_deposit_state(be: Backend) -> dict:
+    return depositmod.state_view(be.state)
+
+
+def cmd_deposit_list_accounts(be: Backend) -> dict:
+    st = be.state
+    return {"accounts": [depositmod.account_view(st, aid)
+                         for aid in sorted(st.get("deposit_accounts", {}),
+                                           key=depositmod.id_num)]}
+
+
+def cmd_deposit_get_account(be: Backend, aid: str) -> dict:
+    st = be.state
+    if aid not in st.get("deposit_accounts", {}):
+        raise HttpError(404, "unknown_deposit_account", account_id=aid)
+    return {"account": depositmod.account_view(st, aid)}
+
+
+def cmd_deposit_list_bonds(be: Backend, q: dict) -> dict:
+    st = be.state
+    aid = (q.get("account_id") or q.get("account") or [None])[0]
+    fid = (q.get("fixture") or [None])[0]
+    gid = (q.get("gid") or [None])[0]
+    status = (q.get("status") or [None])[0]
+    out = []
+    for b in sorted(st.get("deposit_bonds", {}).values(),
+                    key=lambda b: depositmod.id_num(b["id"])):
+        if aid and b.get("account_id") != aid:
+            continue
+        if fid and b.get("fixture") != fid:
+            continue
+        if gid and b.get("gid") != gid:
+            continue
+        if status and b.get("status") != status:
+            continue
+        out.append(depositmod.bond_view(st, b))
+    return {"bonds": out, "count": len(out)}
+
+
+def cmd_deposit_get_bond(be: Backend, bid: str) -> dict:
+    st = be.state
+    b = st.get("deposit_bonds", {}).get(bid)
+    if b is None:
+        raise HttpError(404, "unknown_deposit_bond", guarantee_id=bid)
+    return {"guarantee": depositmod.bond_view(st, b)}
+
+
+def cmd_deposit_list_claims(be: Backend) -> dict:
+    st = be.state
+    return {"claims": [dict(c) for c in sorted(
+        st.get("deposit_claims", {}).values(),
+        key=lambda c: depositmod.id_num(c["id"]))]}
+
+
 # ---------------------------------------------------------------- HTTP 层
 
 ROUTES = {
@@ -1514,6 +1812,26 @@ ROUTES = {
     ("POST", "/deliveries"): lambda be, b: cmd_register_delivery(be, b),
     ("POST", "/deliver"): lambda be, b: cmd_register_delivery(be, b),
     ("POST", "/delivery"): lambda be, b: cmd_register_delivery(be, b),
+    # ---- 赞助方押金担保与结算（/deposit 为规范路径，/guarantee 为别名） ----
+    ("POST", "/deposit/accounts"): lambda be, b: cmd_deposit_create_account(be, b),
+    ("POST", "/deposit/fund"): lambda be, b: cmd_deposit_fund(be, b),
+    ("POST", "/deposit/funds"): lambda be, b: cmd_deposit_fund(be, b),
+    ("POST", "/deposit/refund"): lambda be, b: cmd_deposit_refund(be, b),
+    ("POST", "/deposit/refunds"): lambda be, b: cmd_deposit_refund(be, b),
+    ("POST", "/deposit/fixtures"): lambda be, b: cmd_deposit_set_faces(be, b),
+    ("POST", "/deposit/face"): lambda be, b: cmd_deposit_set_faces(be, b),
+    ("POST", "/deposit/claims"): lambda be, b: cmd_deposit_register_claim(be, b),
+    ("POST", "/deposit/claim"): lambda be, b: cmd_deposit_register_claim(be, b),
+    ("POST", "/deposit/analyze"): lambda be, b: cmd_deposit_analyze(be, b),
+    ("POST", "/guarantee/accounts"): lambda be, b: cmd_deposit_create_account(be, b),
+    ("POST", "/guarantee/fund"): lambda be, b: cmd_deposit_fund(be, b),
+    ("POST", "/guarantee/funds"): lambda be, b: cmd_deposit_fund(be, b),
+    ("POST", "/guarantee/refund"): lambda be, b: cmd_deposit_refund(be, b),
+    ("POST", "/guarantee/refunds"): lambda be, b: cmd_deposit_refund(be, b),
+    ("POST", "/guarantee/fixtures"): lambda be, b: cmd_deposit_set_faces(be, b),
+    ("POST", "/guarantee/claims"): lambda be, b: cmd_deposit_register_claim(be, b),
+    ("POST", "/guarantee/claim"): lambda be, b: cmd_deposit_register_claim(be, b),
+    ("POST", "/guarantee/analyze"): lambda be, b: cmd_deposit_analyze(be, b),
 }
 
 
@@ -1579,6 +1897,29 @@ def make_handler(be: Backend):
                         self._send(200, cmd_get_exhibit(
                             be, urllib.parse.unquote(
                                 path[len("/trace/exhibits/"):])))
+                    # ---- 押金担保查询（/deposit 与 /guarantee 同构） ----
+                    elif path in ("/deposit/state", "/guarantee/state"):
+                        self._send(200, cmd_deposit_state(be))
+                    elif path in ("/deposit/accounts", "/guarantee/accounts"):
+                        self._send(200, cmd_deposit_list_accounts(be))
+                    elif path.startswith(("/deposit/accounts/",
+                                         "/guarantee/accounts/")):
+                        prefix = ("/guarantee/accounts/"
+                                  if path.startswith("/guarantee/accounts/")
+                                  else "/deposit/accounts/")
+                        self._send(200, cmd_deposit_get_account(
+                            be, urllib.parse.unquote(path[len(prefix):])))
+                    elif path in ("/deposit/bonds", "/guarantee/bonds"):
+                        self._send(200, cmd_deposit_list_bonds(be, query))
+                    elif path.startswith(("/deposit/bonds/",
+                                         "/guarantee/bonds/")):
+                        prefix = ("/guarantee/bonds/"
+                                  if path.startswith("/guarantee/bonds/")
+                                  else "/deposit/bonds/")
+                        self._send(200, cmd_deposit_get_bond(
+                            be, urllib.parse.unquote(path[len(prefix):])))
+                    elif path in ("/deposit/claims", "/guarantee/claims"):
+                        self._send(200, cmd_deposit_list_claims(be))
                     elif path.startswith("/idempotency/"):
                         rid = urllib.parse.unquote(
                             path[len("/idempotency/"):])
@@ -1589,7 +1930,7 @@ def make_handler(be: Backend):
                             self._send(rec["code"], rec["body"])
                     else:
                         self._send(404, {"error": "not_found"})
-                except HttpError as e:
+                except (HttpError, depositmod.DepositRuleError) as e:
                     self._send(e.code, e.payload)
 
         def do_POST(self):
@@ -1640,7 +1981,7 @@ def make_handler(be: Backend):
                 try:
                     result = route(be, body)
                     code = 200
-                except HttpError as e:
+                except (HttpError, depositmod.DepositRuleError) as e:
                     # 业务拒绝：整份台账回滚到请求前，杜绝半截写入
                     be.state = snapshot
                     result, code = e.payload, e.code
